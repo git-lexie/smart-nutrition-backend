@@ -13,16 +13,28 @@ const { loadModel, analyzeFoodList } = require('./services/aiService');
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+// Middleware
 app.use(cors());
 app.use(express.json());
 
 // --- DATABASE & AI SETUP ---
-mongoose.connect(process.env.MONGO_URI)
-  .then(async () => {
-    console.log("✅ MongoDB Connected Successfully");
-    await loadModel(); 
-  })
-  .catch(err => console.error("❌ DB Connection Error:", err.message));
+mongoose.connect(process.env.MONGO_URI, {
+    useNewUrlParser: true,
+    useUnifiedTopology: true,
+    authMechanism: 'DEFAULT' 
+})
+.then(async () => {
+  console.log("✅ MongoDB Connected Successfully");
+  try {
+      if (typeof loadModel === 'function') {
+          await loadModel(); 
+          console.log("✅ AI Model Loaded Successfully");
+      }
+  } catch (err) {
+      console.log("⚠️ Note: AI Model not loaded (optional based on your aiService setup)");
+  }
+})
+.catch(err => console.error("❌ DB Connection Error:", err.message));
 
 // --- AUTH MIDDLEWARE ---
 const authenticate = (req, res, next) => {
@@ -39,36 +51,22 @@ const authenticate = (req, res, next) => {
   }
 };
 
-
 // --- ROUTES ---
 
 // 1. SIGNUP ROUTE
 app.post('/api/auth/signup', async (req, res) => {
   try {
     const { name, email, password } = req.body;
-
-    // Check if user already exists
     let user = await User.findOne({ email });
-    if (user) {
-      return res.status(400).json({ message: "User already exists with this email" });
-    }
+    if (user) return res.status(400).json({ message: "User already exists with this email" });
 
-    // Hash the password for security
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
-    // Create and save the new user
-    user = new User({
-      name,
-      email,
-      password: hashedPassword
-    });
-
+    user = new User({ name, email, password: hashedPassword });
     await user.save();
-
     res.status(201).json({ message: "User created successfully!" });
   } catch (err) {
-    console.error("Signup Error:", err.message);
     res.status(500).json({ message: "Server Error during signup" });
   }
 });
@@ -77,35 +75,17 @@ app.post('/api/auth/signup', async (req, res) => {
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body;
-
-    // Find the user by email
     const user = await User.findOne({ email });
-    if (!user) {
-      return res.status(400).json({ message: "Invalid email or password" });
-    }
+    if (!user) return res.status(400).json({ message: "Invalid email or password" });
 
-    // Compare passwords
     const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) {
-      return res.status(400).json({ message: "Invalid email or password" });
-    }
+    if (!isMatch) return res.status(400).json({ message: "Invalid email or password" });
 
-    // Generate a JWT Token
     const payload = { id: user._id };
     const token = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: '7d' });
 
-    // Send token and user info back to frontend
-    res.json({ 
-      token, 
-      user: { 
-        id: user._id, 
-        name: user.name, 
-        email: user.email, 
-        profile: user.profile 
-      } 
-    });
+    res.json({ token, user: { id: user._id, name: user.name, email: user.email, profile: user.profile } });
   } catch (err) {
-    console.error("Login Error:", err.message);
     res.status(500).json({ message: "Server Error during login" });
   }
 });
@@ -113,8 +93,7 @@ app.post('/api/auth/login', async (req, res) => {
 // 3. UPDATE PROFILE
 app.put('/api/user/profile', authenticate, async (req, res) => {
   try {
-    const { age, gender, height, weight, goal, activityLevel } = req.body;
-    
+    const { age, gender, height, weight, goal, activityLevel, voiceGender } = req.body;
     const updateFields = { "profile.isProfileComplete": true };
     if (age) updateFields["profile.age"] = age;
     if (gender) updateFields["profile.gender"] = gender;
@@ -122,15 +101,11 @@ app.put('/api/user/profile', authenticate, async (req, res) => {
     if (weight) updateFields["profile.weight"] = weight;
     if (goal) updateFields["profile.goal"] = goal;
     if (activityLevel) updateFields["profile.activityLevel"] = activityLevel;
+    if (voiceGender) updateFields["profile.voiceGender"] = voiceGender;
 
-    const updatedUser = await User.findByIdAndUpdate(
-      req.user.id, 
-      { $set: updateFields },
-      { new: true }
-    );
+    const updatedUser = await User.findByIdAndUpdate(req.user.id, { $set: updateFields }, { new: true });
     res.json({ success: true, user: updatedUser });
   } catch (err) {
-    console.error("Profile Update Error:", err.message);
     res.status(500).json({ message: "Error updating profile" });
   }
 });
@@ -139,51 +114,108 @@ app.put('/api/user/profile', authenticate, async (req, res) => {
 app.get('/api/user/history', authenticate, async (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 10;
-    const history = await DietarySession.find({ userId: req.user.id })
-      .sort({ createdAt: -1 }).limit(limit).lean();
+    const history = await DietarySession.find({ userId: req.user.id }).sort({ createdAt: -1 }).limit(limit).lean();
     res.json(history);
   } catch (err) {
-    console.error("History Fetch Error:", err.message);
     res.status(500).json({ message: "Error fetching history" });
   }
 });
 
-// 5. PROCESS & SAVE SESSION
+// 5. PROCESS & SAVE SESSION (Online Mode)
 app.post('/api/user/session', authenticate, async (req, res) => {
   try {
-    const { foods, goal } = req.body; 
+    const { foods, goal, totalMacros, date } = req.body; 
     const userId = req.user.id;
-
     const user = await User.findById(userId).lean();
     if (!user) return res.status(404).json({ message: "User not found" });
 
     const sessionHistory = await DietarySession.find({ userId }).sort({ createdAt: -1 }).limit(3).lean();
     
-    // Call your AI service
-    const analysisResult = await analyzeFoodList(foods, user.profile || {}, sessionHistory);
-
-    // Map names properly for the schema
-    const formattedFoods = analysisResult.identifiedFoods.map(food => ({
-        ...food,
-        name: food.match || food.input 
-    }));
+    let analysisResult = {};
+    if (typeof analyzeFoodList === 'function') {
+        analysisResult = await analyzeFoodList(foods, user.profile || {}, sessionHistory);
+    } else {
+        analysisResult = { advice: "Great job tracking.", recommendedActivity: null, recommendedFoods: [], quote: "Consistency is key." };
+    }
 
     const newSession = await DietarySession.create({
-      userId,
-      goal: goal || user.profile?.goal,
-      foods: formattedFoods,
-      macros: analysisResult.macros,
-      advice: analysisResult.advice,
-      recommendedActivity: analysisResult.recommendedActivity,
-      recommendedFoods: analysisResult.recommendedFoods,
-      quote: analysisResult.quote
+      userId, goal: goal || user.profile?.goal, foods, macros: totalMacros, date: date || new Date().toISOString(),
+      advice: analysisResult.advice, recommendedActivity: analysisResult.recommendedActivity,
+      recommendedFoods: analysisResult.recommendedFoods, quote: analysisResult.quote
     });
-
     res.json(newSession);
   } catch (error) {
-    console.error("Session Processing Error:", error.message);
     res.status(500).json({ message: "AI Analysis failed" });
   }
+});
+
+// 6. SYNC OFFLINE DATA
+app.post('/api/user/sync', authenticate, async (req, res) => {
+    try {
+        const { sessions } = req.body;
+        const userId = req.user.id;
+        if (!sessions || !Array.isArray(sessions)) return res.status(400).json({ message: "Invalid session array." });
+
+        const syncPromises = sessions.map(async (offlineSession) => {
+            return DietarySession.create({
+                userId, goal: "Synced Offline Session", date: offlineSession.timestamp, foods: offlineSession.meal_items,
+                macros: { calories: offlineSession.total_calories, protein: offlineSession.total_protein, carbs: offlineSession.total_carbs, fats: offlineSession.total_fat },
+                advice: "This meal was logged offline and synced automatically.", quote: "Data successfully restored!"
+            });
+        });
+        await Promise.all(syncPromises);
+        res.status(200).json({ message: `Successfully synced ${sessions.length} offline sessions.` });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to sync offline data." });
+    }
+});
+
+// 7. DELETE SESSION 
+app.delete('/api/user/session/:id', authenticate, async (req, res) => {
+    try {
+        const sessionId = req.params.id;
+        const session = await DietarySession.findOne({ _id: sessionId, userId: req.user.id });
+        if (!session) return res.status(404).json({ message: "Session not found or unauthorized" });
+
+        await DietarySession.deleteOne({ _id: sessionId });
+        res.status(200).json({ message: "Session deleted successfully" });
+    } catch (error) {
+        res.status(500).json({ message: "Server Error during deletion" });
+    }
+});
+
+// 8. UPDATE / EDIT SESSION 
+app.put('/api/user/session/:id', authenticate, async (req, res) => {
+    try {
+        const sessionId = req.params.id;
+        const { foods, goal, totalMacros, date } = req.body;
+        const userId = req.user.id;
+
+        const session = await DietarySession.findOne({ _id: sessionId, userId });
+        if (!session) return res.status(404).json({ message: "Session not found" });
+
+        const user = await User.findById(userId).lean();
+        const sessionHistory = await DietarySession.find({ userId }).sort({ createdAt: -1 }).limit(3).lean();
+        
+        // Re-analyze the updated meal
+        let analysisResult = {};
+        if (typeof analyzeFoodList === 'function') {
+            analysisResult = await analyzeFoodList(foods, user.profile || {}, sessionHistory);
+        } else {
+            analysisResult = { advice: "Meal updated successfully.", recommendedActivity: null, recommendedFoods: [], quote: "Adjustments lead to progress." };
+        }
+
+        const updatedSession = await DietarySession.findByIdAndUpdate(
+            sessionId,
+            { foods, macros: totalMacros, date: date || session.date, advice: analysisResult.advice, recommendedActivity: analysisResult.recommendedActivity, recommendedFoods: analysisResult.recommendedFoods, quote: analysisResult.quote },
+            { new: true }
+        );
+
+        res.status(200).json(updatedSession);
+    } catch (error) {
+        console.error("Update Error:", error.message);
+        res.status(500).json({ message: "Server Error during update" });
+    }
 });
 
 // --- START SERVER ---
